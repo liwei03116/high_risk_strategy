@@ -12,6 +12,10 @@ Requirements: Node.js 20+, Python 3.11+.
 
 The API stores data in `data/alerts.db` (SQLite). Schema migrations live in `backend/migrations/versions/`; migrations create schema only and do not insert sample rows. To enable Telegram notifications, copy `.env.example` to `.env` in the project root and replace `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` with your own values. The app reads `.env`, not `.env.example`, and loads it from the project root regardless of the launch directory. Restart the API after changing `.env`. When configured, the API sends a startup message and subsequent signal alerts to the configured Telegram chat. Never commit bot tokens; rotate any token that has been exposed.
 
+## Oracle Cloud Ubuntu deployment
+
+For a restricted single-instance deployment using Docker Compose and SSH-tunnel-only dashboard access, see [deploy/oci-ubuntu.md](./deploy/oci-ubuntu.md).
+
 ## Integration status and known limitations
 
 - The dashboard reads persisted alerts, public ticker results, provider health, and paper-trade records from the backend. It does not substitute sample alerts when the API fails.
