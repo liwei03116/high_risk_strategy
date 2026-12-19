@@ -1,10 +1,10 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
-from app import services
+from app import db, services
 
 
 class CandleAdapter:
@@ -122,3 +122,67 @@ async def test_startup_notification_is_sent_to_configured_telegram(monkeypatch):
     assert payload["chat_id"] == "test-chat"
     assert "is online" in payload["text"]
     assert "no orders are placed" in payload["text"]
+
+
+@pytest.mark.asyncio
+async def test_early_observation_is_sent_before_confirmation_threshold(monkeypatch):
+    alerts = []
+    monkeypatch.setattr(services.db, "get_active_cooldown", lambda symbol, now: None)
+    monkeypatch.setattr(services.db, "has_recent_early_alert", lambda *args: False)
+    monkeypatch.setattr(services.db, "insert_alert", lambda alert: alerts.append(alert))
+
+    async def no_telegram(client, alert):
+        return None
+
+    monkeypatch.setattr(services, "_notify_telegram", no_telegram)
+    candles = candles_for(-2.5)
+    candles[-1]["open"] = 100.0
+    candles[-1]["close"] = 97.8
+    candles[-1]["quote_volume"] = 700_000.0
+    adapter = CandleAdapter(candles)
+    ticker = {
+        "symbol": "EARLYUSDT",
+        "venue": adapter.venue,
+        "last_price": 97.8,
+        "change_24h_pct": 0.0,
+        "quote_volume_24h": 100_000_000.0,
+    }
+
+    async with httpx.AsyncClient() as client:
+        await services._evaluate_candidate(
+            client,
+            adapter,
+            ticker,
+            datetime(2026, 1, 14, 23, 0, tzinfo=timezone.utc),
+            services.asyncio.Semaphore(1),
+            one_minute_change_pct=-2.2,
+        )
+
+    assert len(alerts) == 1
+    assert alerts[0]["direction"] == "short-watch"
+    assert alerts[0]["reason_code"] == "early-observation"
+    assert alerts[0]["details"]["tier"] == "early"
+
+
+def test_early_alert_deduplication_does_not_suppress_confirmation(monkeypatch, tmp_path):
+    monkeypatch.setattr(db.settings, "database_path", str(tmp_path / "alert-tiers.db"))
+    db.initialize()
+    now = datetime(2026, 1, 14, 23, 0, tzinfo=timezone.utc)
+    early_alert = {
+        "created_at": now.isoformat(),
+        "symbol": "TIERUSDT",
+        "direction": "short-watch",
+        "source": "market",
+        "title": "Early observation",
+        "explanation": "Early-only test alert.",
+        "reason_code": "early-observation",
+    }
+
+    db.insert_alert(early_alert)
+
+    since = now - timedelta(minutes=10)
+    assert db.has_recent_early_alert("TIERUSDT", "short-watch", since)
+    assert not db.has_recent_alert("TIERUSDT", "short-watch", since)
+
+    db.insert_alert({**early_alert, "reason_code": None, "title": "Confirmed impulse"})
+    assert db.has_recent_alert("TIERUSDT", "short-watch", since)

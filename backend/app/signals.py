@@ -27,6 +27,54 @@ def market_impulse(
     }
 
 
+def early_market_impulse(
+    symbol: str,
+    one_minute_change_pct: float | None,
+    candles: list[dict],
+    move_threshold_pct: float = 2.0,
+    turnover_threshold: float = 100_000.0,
+    volume_multiple: float = 3.0,
+    now: datetime | None = None,
+) -> dict | None:
+    if one_minute_change_pct is None or len(candles) < 21:
+        return None
+    latest = candles[-1]
+    if "open_time" in latest:
+        now_ms = int((now or datetime.now(timezone.utc)).timestamp() * 1000)
+        if now_ms - latest["open_time"] > 90_000 or latest["open_time"] > now_ms + 5_000:
+            return None
+    previous_volumes = [max(0.0, candle["quote_volume"]) for candle in candles[-21:-1]]
+    baseline = median(previous_volumes)
+    turnover = max(0.0, latest["quote_volume"])
+    if baseline <= 0 or turnover <= turnover_threshold or turnover < baseline * volume_multiple:
+        return None
+    if one_minute_change_pct <= -move_threshold_pct:
+        direction = "short-watch"
+    elif one_minute_change_pct >= move_threshold_pct:
+        direction = "long-watch"
+    else:
+        return None
+    return {
+        "symbol": symbol,
+        "direction": direction,
+        "source": "market",
+        "title": f"{symbol} early observation",
+        "explanation": (
+            f"Early observation: 1-minute move {one_minute_change_pct:.2f}% with "
+            f"{turnover:,.0f} USDT turnover ({turnover / baseline:.1f}x the prior "
+            "20-minute median). Confirmation remains ±5% over 3 minutes."
+        ),
+        "details": {
+            "tier": "early",
+            "change_pct": one_minute_change_pct,
+            "quote_turnover": turnover,
+            "turnover_baseline_1m": baseline,
+            "turnover_multiple": turnover / baseline,
+            "window": "1m",
+        },
+    }
+
+
 def three_minute_metrics(candles: list[dict], now: datetime | None = None) -> tuple[float, float] | None:
     if len(candles) < 3:
         return None

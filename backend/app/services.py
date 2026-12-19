@@ -8,6 +8,7 @@ from . import db
 from .adapters.markets import BinanceUSDMAdapter, BybitLinearAdapter, OKXSwapAdapter, ProviderStatus
 from .config import settings
 from .signals import (
+    early_market_impulse,
     exit_wick_signal,
     extreme_pulse_cooldown,
     has_volume_wick_rejection,
@@ -36,20 +37,21 @@ oi_locks: dict[tuple[str, str], asyncio.Lock] = {}
 exit_monitor_errors: dict[str, str | None] = {adapter.venue: None for adapter in ADAPTERS}
 
 
-def _three_minute_price_change(key: tuple[str, str], price: float, now: datetime) -> float | None:
-    history = price_history.setdefault(key, [])
-    history.append((now, price))
-    history[:] = [(stamp, value) for stamp, value in history if now - stamp <= timedelta(minutes=5)]
+def _window_price_change(
+    history: list[tuple[datetime, float]],
+    now: datetime,
+    window_seconds: int,
+) -> float | None:
     candidates = [
-        (abs((now - stamp).total_seconds() - 180), value, (now - stamp).total_seconds())
+        (abs((now - stamp).total_seconds() - window_seconds), value, (now - stamp).total_seconds())
         for stamp, value in history[:-1]
     ]
     if not candidates:
         return None
     distance, base_price, age = min(candidates, key=lambda row: row[0])
-    if distance > 10 or base_price <= 0 or age < 170:
+    if distance > 10 or base_price <= 0 or age < window_seconds - 10:
         return None
-    return (price / base_price - 1) * 100
+    return (history[-1][1] / base_price - 1) * 100
 
 
 async def _send_telegram_message(client: httpx.AsyncClient, text: str) -> None:
@@ -414,24 +416,41 @@ async def _evaluate_candidate(
     ticker: dict,
     now: datetime,
     semaphore: asyncio.Semaphore,
+    one_minute_change_pct: float | None = None,
 ) -> None:
     candles = await _get_candles(client, adapter, ticker["symbol"], now, semaphore)
     candle_errors[adapter.venue] = None
     metrics = three_minute_metrics(candles, now)
     if metrics is None:
-        return
-    change_pct, quote_turnover = metrics
-    candidate = market_impulse(
-        ticker["symbol"],
-        change_pct,
-        quote_turnover,
-        move_threshold_pct=settings.impulse_change_threshold_pct,
-        turnover_threshold=settings.impulse_turnover_threshold_usdt,
-    )
+        change_pct = None
+        quote_turnover = sum(max(0.0, candle["quote_volume"]) for candle in candles[-3:])
+        candidate = None
+    else:
+        change_pct, quote_turnover = metrics
+        candidate = market_impulse(
+            ticker["symbol"],
+            change_pct,
+            quote_turnover,
+            move_threshold_pct=settings.impulse_change_threshold_pct,
+            turnover_threshold=settings.impulse_turnover_threshold_usdt,
+        )
+    early_candidate = None
+    if candidate is None:
+        early_candidate = early_market_impulse(
+            ticker["symbol"],
+            one_minute_change_pct,
+            candles,
+            move_threshold_pct=settings.early_move_threshold_pct,
+            turnover_threshold=settings.early_turnover_threshold_usdt,
+            volume_multiple=settings.early_volume_multiple,
+            now=now,
+        )
+        candidate = early_candidate
     if candidate is None:
         return
 
     direction = candidate["direction"]
+    is_early = early_candidate is not None
     prior_move = ticker["change_24h_pct"]
     if abs(prior_move) >= 15:
         _record_filtered_candidate(
@@ -473,7 +492,10 @@ async def _evaluate_candidate(
             },
         )
         return
-    if db.has_recent_alert(ticker["symbol"], direction, now - timedelta(minutes=10)):
+    since = now - timedelta(minutes=10)
+    if is_early and db.has_recent_early_alert(ticker["symbol"], direction, since):
+        return
+    if not is_early and db.has_recent_alert(ticker["symbol"], direction, since):
         return
 
     details = {
@@ -482,7 +504,7 @@ async def _evaluate_candidate(
         "last_price": ticker["last_price"],
         "change_24h_pct": prior_move,
         "state": "active",
-        "confirmation": "awaiting-directional-retest",
+        "confirmation": "early-observation" if is_early else "awaiting-directional-retest",
     }
     if liquidity:
         details["liquidity_window"] = liquidity["reason"]
@@ -495,6 +517,7 @@ async def _evaluate_candidate(
         "title": candidate["title"],
         "explanation": candidate["explanation"],
         "details": details,
+        "reason_code": "early-observation" if is_early else None,
     }
     db.insert_alert(alert)
     await _notify_telegram(client, alert)
@@ -536,9 +559,21 @@ async def scan_once() -> list[dict]:
                         db.ensure_cooldown(symbol, now.isoformat(), pulse["expires_at"], pulse["reason"])
 
                 key = (adapter.venue, symbol)
-                price_change = _three_minute_price_change(key, ticker["last_price"], now)
-                if price_change is not None and abs(price_change) >= settings.impulse_change_threshold_pct * 0.8:
-                    candidates.append((adapter, ticker))
+                history = price_history.setdefault(key, [])
+                history.append((now, ticker["last_price"]))
+                history[:] = [
+                    (stamp, value) for stamp, value in history
+                    if now - stamp <= timedelta(minutes=5)
+                ]
+                one_minute_change = _window_price_change(history, now, 60)
+                three_minute_change = _window_price_change(history, now, 180)
+                if (
+                    (one_minute_change is not None
+                     and abs(one_minute_change) >= settings.early_move_threshold_pct)
+                    or (three_minute_change is not None
+                        and abs(three_minute_change) >= settings.impulse_change_threshold_pct * 0.8)
+                ):
+                    candidates.append((adapter, ticker, one_minute_change))
         pulse_seen.clear()
         pulse_seen.update(current_pulse_symbols)
         latest_tickers = fresh
@@ -561,11 +596,11 @@ async def scan_once() -> list[dict]:
             if isinstance(result, Exception):
                 exit_monitor_errors[adapter.venue] = f"{type(result).__name__}: {result}"
         evaluations = [
-            _evaluate_candidate(client, adapter, ticker, now, semaphore)
-            for adapter, ticker in candidates
+            _evaluate_candidate(client, adapter, ticker, now, semaphore, one_minute_change)
+            for adapter, ticker, one_minute_change in candidates
         ]
         results = await asyncio.gather(*evaluations, return_exceptions=True)
-        for (adapter, _), result in zip(candidates, results):
+        for (adapter, _, _), result in zip(candidates, results):
             if isinstance(result, Exception):
                 candle_errors[adapter.venue] = f"{type(result).__name__}: {result}"
     latest_scan_at = datetime.now(timezone.utc).isoformat()

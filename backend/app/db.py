@@ -233,7 +233,22 @@ def has_recent_alert(symbol: str, direction: str, since: datetime) -> bool:
         row = db.execute(
             """
             SELECT 1 FROM alerts
-            WHERE symbol=? AND direction=? AND source='market' AND status='active' AND created_at>=?
+            WHERE symbol=? AND direction=? AND source='market' AND status='active'
+              AND COALESCE(reason_code, '')!='early-observation' AND created_at>=?
+            LIMIT 1
+            """,
+            (symbol, direction, since.isoformat()),
+        ).fetchone()
+    return row is not None
+
+
+def has_recent_early_alert(symbol: str, direction: str, since: datetime) -> bool:
+    with connect() as db:
+        row = db.execute(
+            """
+            SELECT 1 FROM alerts
+            WHERE symbol=? AND direction=? AND source='market' AND status='active'
+              AND reason_code='early-observation' AND created_at>=?
             LIMIT 1
             """,
             (symbol, direction, since.isoformat()),

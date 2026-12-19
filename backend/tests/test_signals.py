@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 from app.signals import (
     classify_oi,
+    early_market_impulse,
     extreme_pulse_cooldown,
     has_volume_wick_rejection,
     market_impulse,
@@ -41,6 +42,26 @@ def test_three_minute_metrics_and_symmetric_direction_thresholds():
     assert turnover == 600000
     assert market_impulse("XUSDT", change, turnover)["direction"] == "long-watch"
     assert market_impulse("XUSDT", -change, turnover)["direction"] == "short-watch"
+
+
+def test_early_market_impulse_requires_move_and_turnover_acceleration():
+    candles = [
+        {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "quote_volume": 20_000.0}
+        for _ in range(20)
+    ]
+    candles.append({
+        "open": 100.0, "high": 100.0, "low": 97.8, "close": 97.8, "quote_volume": 100_001.0,
+    })
+
+    signal = early_market_impulse("XUSDT", -2.2, candles)
+
+    assert signal is not None
+    assert signal["direction"] == "short-watch"
+    assert signal["details"]["tier"] == "early"
+    assert signal["details"]["turnover_multiple"] > 3
+    assert early_market_impulse("XUSDT", -1.9, candles) is None
+    candles[-1]["quote_volume"] = 60_001.0
+    assert early_market_impulse("XUSDT", -2.2, candles) is None
 
 
 def test_volume_spike_and_directional_rejection_wick_filter():
