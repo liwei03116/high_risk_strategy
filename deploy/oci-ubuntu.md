@@ -68,15 +68,32 @@ ssh -i "C:\path\to\your-oci-key.key" -L 8080:127.0.0.1:8080 ubuntu@YOUR_INSTANCE
 Then open `http://localhost:8080` in your browser. The SSH tunnel encrypts
 traffic; the dashboard is not exposed directly to the public internet.
 
-## Updating
+## Updating from a deployment ZIP
 
-Upload a new deployment archive, extract it over the application source
-(preserving `.env` and `data/`), then run:
+Create/download the latest `oci-deploy.zip` from the project, then upload it
+from PowerShell:
+
+```powershell
+scp -i "C:\path\to\your-oci-key.key" .\oci-deploy.zip ubuntu@YOUR_INSTANCE_IP:/tmp/oci-deploy.zip
+```
+
+On the instance, back up the runtime configuration and database, extract the
+new source to a temporary directory, and copy it over the existing deployment:
 
 ```bash
 cd /opt/crypto-early-warning
+mkdir -p "$HOME/crypto-early-warning-backup"
+cp -a .env data "$HOME/crypto-early-warning-backup/"
+mkdir -p /tmp/crypto-early-warning-update
+unzip -o /tmp/oci-deploy.zip -d /tmp/crypto-early-warning-update
+sudo cp -a /tmp/crypto-early-warning-update/. /opt/crypto-early-warning/
+cd /opt/crypto-early-warning
 sudo docker compose up -d --build
+sudo docker compose ps
+sudo docker compose logs --tail=100
 ```
 
-The SQLite database persists in `data/` across container rebuilds. Back it up
-before major updates.
+The ZIP intentionally contains neither `.env` nor `data/`, so the existing
+Telegram configuration and SQLite database remain in place. Keep the backup
+until the updated dashboard and API are verified. Repeat the upload, extract,
+copy, and Compose commands for future ZIP updates.
