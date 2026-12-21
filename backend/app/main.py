@@ -4,9 +4,9 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from typing import Literal
 
+import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-import httpx
 from pydantic import BaseModel, Field
 
 from . import db
@@ -21,13 +21,17 @@ async def lifespan(app: FastAPI):
     async with httpx.AsyncClient() as client:
         await services.notify_telegram_startup(client)
     services.scanner_task = asyncio.create_task(scanner_loop())
+    services.trend_stream_task = asyncio.create_task(services.trend_stream_loop())
     try:
         yield
     finally:
-        if services.scanner_task:
-            services.scanner_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await services.scanner_task
+        for task in (services.scanner_task, services.trend_stream_task):
+            if task:
+                task.cancel()
+        for task in (services.scanner_task, services.trend_stream_task):
+            if task:
+                with suppress(asyncio.CancelledError):
+                    await task
 
 
 app = FastAPI(title="Crypto Early-Warning Alerts API", version="0.1.0", lifespan=lifespan)

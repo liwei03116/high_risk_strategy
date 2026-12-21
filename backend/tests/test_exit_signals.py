@@ -220,6 +220,7 @@ def test_paper_trade_api_creates_venue_bound_position_and_manual_close(monkeypat
 
     monkeypatch.setattr(main, "scanner_loop", idle_scanner)
     monkeypatch.setattr(services, "notify_telegram_startup", notify_startup)
+    monkeypatch.setattr(services, "trend_stream_loop", idle_scanner)
     with TestClient(main.app) as client:
         assert startup_notifications == [True]
         created = client.post("/api/paper-trades", json={

@@ -8,6 +8,7 @@ from app.signals import (
     market_impulse,
     melbourne_low_liquidity,
     melbourne_turnover_filter,
+    short_window_trend,
     three_minute_metrics,
 )
 
@@ -62,6 +63,29 @@ def test_early_market_impulse_requires_move_and_turnover_acceleration():
     assert early_market_impulse("XUSDT", -1.9, candles) is None
     candles[-1]["quote_volume"] = 60_001.0
     assert early_market_impulse("XUSDT", -2.2, candles) is None
+
+
+def test_short_window_trend_requires_price_move_turnover_and_matching_taker_flow():
+    now_ms = 1_800_000_000_000
+    buy_trades = [(now_ms - 15_000, 100.0, 0.0, 0.0)]
+    buy_trades.extend((now_ms - 4_000 + i * 1_000, 100.6, 12_000.0, 0.0) for i in range(5))
+
+    signal = short_window_trend("XUSDT", buy_trades, now_ms)
+
+    assert signal is not None
+    assert signal["direction"] == "long-watch"
+    assert signal["details"]["window"] == "15s"
+    assert signal["details"]["flow_dominance"] == 1
+
+    sell_trades = [(now_ms - 15_000, 100.0, 0.0, 0.0)]
+    sell_trades.extend((now_ms - 4_000 + i * 1_000, 99.4, 0.0, 12_000.0) for i in range(5))
+    assert short_window_trend("XUSDT", sell_trades, now_ms)["direction"] == "short-watch"
+    mixed_flow = [(stamp, price, buy, sell) for stamp, price, buy, sell in buy_trades]
+    mixed_flow[-2:] = [
+        (stamp, price, 0.0, 12_000.0)
+        for stamp, price, _, _ in mixed_flow[-2:]
+    ]
+    assert short_window_trend("XUSDT", mixed_flow, now_ms) is None
 
 
 def test_volume_spike_and_directional_rejection_wick_filter():

@@ -164,6 +164,106 @@ async def test_early_observation_is_sent_before_confirmation_threshold(monkeypat
     assert alerts[0]["details"]["tier"] == "early"
 
 
+@pytest.mark.asyncio
+async def test_binance_trade_stream_emits_independent_trend_alert(monkeypatch):
+    alerts = []
+    now = datetime.now(timezone.utc)
+    baseline_time = now - timedelta(seconds=15)
+    baseline_ms = int(baseline_time.timestamp() * 1000)
+    current_ms = int(now.timestamp() * 1000)
+    services.trend_trade_history.clear()
+    services.trend_alerted_until.clear()
+    services.ticker_snapshot_by_key[("binance-usdm", "FASTUSDT")] = {
+        "change_24h_pct": 0.0,
+    }
+    monkeypatch.setattr(services.db, "get_active_cooldown", lambda *args: None)
+    monkeypatch.setattr(services.db, "has_recent_trend_alert", lambda *args: False)
+    monkeypatch.setattr(services.db, "insert_alert", lambda alert: alerts.append(alert))
+
+    async def no_telegram(client, alert):
+        return None
+
+    monkeypatch.setattr(services, "_notify_telegram", no_telegram)
+    events = [
+        {"e": "aggTrade", "s": "FASTUSDT", "T": baseline_ms, "p": "100", "q": "1", "m": True},
+        {"e": "aggTrade", "s": "FASTUSDT", "T": current_ms, "p": "100.6", "q": "600", "m": False},
+    ]
+    async with httpx.AsyncClient() as client:
+        await services._process_binance_aggregate_trade(client, events[0], baseline_time)
+        await services._process_binance_aggregate_trade(client, events[1], now)
+
+    assert len(alerts) == 1
+    assert alerts[0]["direction"] == "long-watch"
+    assert alerts[0]["reason_code"] == "trend-observation"
+    assert alerts[0]["details"]["window"] == "15s"
+
+
+@pytest.mark.asyncio
+async def test_bybit_public_trade_message_is_normalized_to_quote_turnover(monkeypatch):
+    observed = []
+
+    async def record_trade(*args, **kwargs):
+        observed.append(args[1:])
+
+    monkeypatch.setattr(services, "_process_market_trade", record_trade)
+    trade = {
+        "s": "ALTUSDT",
+        "T": 1_800_000_000_000,
+        "p": "2.5",
+        "v": "4000",
+        "S": "Sell",
+    }
+
+    async with httpx.AsyncClient() as client:
+        await services._process_bybit_trade_message(
+            client,
+            {"topic": "publicTrade.ALTUSDT", "data": [trade]},
+        )
+
+    assert observed == [("bybit-linear", "ALTUSDT", 1_800_000_000_000, 2.5, 10_000.0, "sell")]
+
+
+@pytest.mark.asyncio
+async def test_okx_trade_message_uses_contract_metadata_for_quote_turnover(monkeypatch):
+    observed = []
+
+    async def record_trade(*args, **kwargs):
+        observed.append(args[1:])
+
+    monkeypatch.setattr(services, "_process_market_trade", record_trade)
+    trade = {
+        "instId": "BTC-USDT-SWAP",
+        "ts": "1800000000000",
+        "px": "100",
+        "sz": "10",
+        "side": "buy",
+    }
+    specs = {
+        "BTC-USDT-SWAP": {
+            "ct_val": 0.01,
+            "ct_val_ccy": "BTC",
+            "base_ccy": "BTC",
+            "quote_ccy": "USDT",
+        },
+    }
+
+    async with httpx.AsyncClient() as client:
+        await services._process_okx_trade_message(
+            client,
+            {"arg": {"channel": "trades"}, "data": [trade]},
+            specs,
+        )
+
+    assert observed == [("okx-swap", "BTCUSDT", 1_800_000_000_000, 100.0, 10.0, "buy")]
+    assert services._okx_quote_turnover(100, 10, specs["BTC-USDT-SWAP"]) == 10
+    assert services._okx_quote_turnover(100, 10, {
+        "ct_val": 1,
+        "ct_val_ccy": "USDT",
+        "base_ccy": "BTC",
+        "quote_ccy": "USDT",
+    }) == 10
+
+
 def test_early_alert_deduplication_does_not_suppress_confirmation(monkeypatch, tmp_path):
     monkeypatch.setattr(db.settings, "database_path", str(tmp_path / "alert-tiers.db"))
     db.initialize()
@@ -183,6 +283,29 @@ def test_early_alert_deduplication_does_not_suppress_confirmation(monkeypatch, t
     since = now - timedelta(minutes=10)
     assert db.has_recent_early_alert("TIERUSDT", "short-watch", since)
     assert not db.has_recent_alert("TIERUSDT", "short-watch", since)
+    assert not db.has_recent_trend_alert("TIERUSDT", "short-watch", since)
 
     db.insert_alert({**early_alert, "reason_code": None, "title": "Confirmed impulse"})
     assert db.has_recent_alert("TIERUSDT", "short-watch", since)
+
+
+def test_trend_alert_deduplication_is_scoped_to_exchange(monkeypatch, tmp_path):
+    monkeypatch.setattr(db.settings, "database_path", str(tmp_path / "venue-trend-alerts.db"))
+    db.initialize()
+    now = datetime.now(timezone.utc)
+    for venue in ("binance-usdm", "bybit-linear"):
+        db.insert_alert({
+            "created_at": now.isoformat(),
+            "symbol": "MULTIUSDT",
+            "direction": "long-watch",
+            "source": "market",
+            "title": f"Trend observation ({venue})",
+            "explanation": "Test alert.",
+            "reason_code": "trend-observation",
+            "details": {"venue": venue},
+        })
+
+    since = now - timedelta(minutes=10)
+    assert db.has_recent_trend_alert("MULTIUSDT", "long-watch", since, "binance-usdm")
+    assert db.has_recent_trend_alert("MULTIUSDT", "long-watch", since, "bybit-linear")
+    assert not db.has_recent_trend_alert("MULTIUSDT", "long-watch", since, "okx-swap")

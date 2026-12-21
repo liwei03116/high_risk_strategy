@@ -234,7 +234,8 @@ def has_recent_alert(symbol: str, direction: str, since: datetime) -> bool:
             """
             SELECT 1 FROM alerts
             WHERE symbol=? AND direction=? AND source='market' AND status='active'
-              AND COALESCE(reason_code, '')!='early-observation' AND created_at>=?
+              AND COALESCE(reason_code, '') NOT IN ('early-observation', 'trend-observation')
+              AND created_at>=?
             LIMIT 1
             """,
             (symbol, direction, since.isoformat()),
@@ -253,6 +254,37 @@ def has_recent_early_alert(symbol: str, direction: str, since: datetime) -> bool
             """,
             (symbol, direction, since.isoformat()),
         ).fetchone()
+    return row is not None
+
+
+def has_recent_trend_alert(
+    symbol: str,
+    direction: str,
+    since: datetime,
+    venue: str | None = None,
+) -> bool:
+    with connect() as db:
+        if venue is None:
+            row = db.execute(
+                """
+                SELECT 1 FROM alerts
+                WHERE symbol=? AND direction=? AND source='market' AND status='active'
+                  AND reason_code='trend-observation' AND created_at>=?
+                LIMIT 1
+                """,
+                (symbol, direction, since.isoformat()),
+            ).fetchone()
+        else:
+            row = db.execute(
+                """
+                SELECT 1 FROM alerts
+                WHERE symbol=? AND direction=? AND source='market' AND status='active'
+                  AND reason_code='trend-observation' AND created_at>=?
+                  AND json_extract(details, '$.venue')=?
+                LIMIT 1
+                """,
+                (symbol, direction, since.isoformat(), venue),
+            ).fetchone()
     return row is not None
 
 

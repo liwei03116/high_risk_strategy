@@ -1,8 +1,11 @@
 import asyncio
+import json
 import logging
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import websockets
 
 from . import db
 from .adapters.markets import BinanceUSDMAdapter, BybitLinearAdapter, OKXSwapAdapter, ProviderStatus
@@ -16,6 +19,7 @@ from .signals import (
     melbourne_turnover_filter,
     oi_unwind_signal,
     position_profit_pct,
+    short_window_trend,
     three_minute_metrics,
     trailing_drawdown_pct,
 )
@@ -24,8 +28,20 @@ ADAPTERS = [BinanceUSDMAdapter(), BybitLinearAdapter(), OKXSwapAdapter()]
 provider_status = {adapter.venue: ProviderStatus(adapter.venue) for adapter in ADAPTERS}
 candle_errors: dict[str, str | None] = {adapter.venue: None for adapter in ADAPTERS}
 latest_tickers: list[dict] = []
+ticker_snapshot_by_key: dict[tuple[str, str], dict] = {}
 scanner_task: asyncio.Task | None = None
+trend_stream_task: asyncio.Task | None = None
 price_history: dict[tuple[str, str], list[tuple[datetime, float]]] = {}
+trend_trade_history: dict[tuple[str, str], deque[tuple[int, float, float, float]]] = {}
+trend_alerted_until: dict[tuple[str, str, str], datetime] = {}
+trend_stream_last_message: dict[str, str | None] = {
+    venue: None for venue in ("binance-usdm", "bybit-linear", "okx-swap")
+}
+trend_stream_error: dict[str, str | None] = {
+    venue: None for venue in ("binance-usdm", "bybit-linear", "okx-swap")
+}
+okx_contract_specs: dict[str, dict] = {}
+okx_contract_specs_updated_at: datetime | None = None
 pulse_seen: set[str] = set()
 telegram_error: str | None = None
 latest_scan_at: str | None = None
@@ -35,6 +51,353 @@ candle_locks: dict[tuple[str, str], asyncio.Lock] = {}
 oi_cache: dict[tuple[str, str], tuple[datetime, dict]] = {}
 oi_locks: dict[tuple[str, str], asyncio.Lock] = {}
 exit_monitor_errors: dict[str, str | None] = {adapter.venue: None for adapter in ADAPTERS}
+BINANCE_AGG_TRADE_STREAM = "wss://fstream.binance.com/ws/!aggTrade@arr"
+BYBIT_PUBLIC_TRADE_STREAM = "wss://stream.bybit.com/v5/public/linear"
+OKX_PUBLIC_TRADE_STREAM = "wss://ws.okx.com:8443/ws/v5/public"
+TREND_STREAM_REFRESH_SECONDS = 60
+
+
+async def _process_market_trade(
+    client: httpx.AsyncClient,
+    venue: str,
+    symbol: str,
+    timestamp_ms: int,
+    price: float,
+    quote_turnover: float,
+    aggressive_side: str,
+    received_at: datetime | None = None,
+) -> None:
+    if not symbol.endswith("USDT") or price <= 0 or quote_turnover <= 0:
+        return
+    if aggressive_side not in ("buy", "sell"):
+        return
+    now = received_at or datetime.now(timezone.utc)
+    trade_time = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+    if abs((now - trade_time).total_seconds()) > 5:
+        return
+    trend_stream_last_message[venue] = now.isoformat()
+    trend_stream_error[venue] = None
+
+    history = trend_trade_history.setdefault((venue, symbol), deque())
+    second_ms = timestamp_ms // 1000 * 1000
+    buy_turnover = quote_turnover if aggressive_side == "buy" else 0.0
+    sell_turnover = quote_turnover if aggressive_side == "sell" else 0.0
+    if history and history[-1][0] == second_ms:
+        previous = history[-1]
+        history[-1] = (
+            second_ms,
+            price,
+            previous[2] + buy_turnover,
+            previous[3] + sell_turnover,
+        )
+    else:
+        history.append((second_ms, price, buy_turnover, sell_turnover))
+    retention_ms = (settings.trend_window_seconds + 5) * 1000
+    while history and timestamp_ms - history[0][0] > retention_ms:
+        history.popleft()
+
+    signal = short_window_trend(
+        symbol,
+        history,
+        timestamp_ms,
+        window_seconds=settings.trend_window_seconds,
+        move_threshold_pct=settings.trend_move_threshold_pct,
+        turnover_threshold=settings.trend_turnover_threshold_usdt,
+        flow_dominance=settings.trend_flow_dominance,
+    )
+    if signal is None:
+        return
+    direction = signal["direction"]
+    alert_key = (venue, symbol, direction)
+    if trend_alerted_until.get(alert_key, now) > now:
+        return
+    ticker = ticker_snapshot_by_key.get((venue, symbol))
+    if ticker and abs(ticker["change_24h_pct"]) >= 15:
+        trend_alerted_until[alert_key] = now + timedelta(
+            minutes=settings.trend_alert_cooldown_minutes
+        )
+        return
+    if db.get_active_cooldown(symbol, now):
+        trend_alerted_until[alert_key] = now + timedelta(
+            minutes=settings.trend_alert_cooldown_minutes
+        )
+        return
+    since = now - timedelta(minutes=settings.trend_alert_cooldown_minutes)
+    if db.has_recent_trend_alert(symbol, direction, since, venue):
+        trend_alerted_until[alert_key] = now + timedelta(
+            minutes=settings.trend_alert_cooldown_minutes
+        )
+        return
+    alert = {
+        "created_at": now.isoformat(),
+        "symbol": symbol,
+        "direction": direction,
+        "source": "market",
+        "title": f"{symbol} 15-second trend watch",
+        "explanation": signal["explanation"],
+        "reason_code": "trend-observation",
+        "details": {
+            **signal["details"],
+            "venue": venue,
+            "last_price": price,
+            "change_24h_pct": ticker["change_24h_pct"] if ticker else None,
+            "confirmation": "awaiting-1m-early-observation",
+        },
+    }
+    db.insert_alert(alert)
+    trend_alerted_until[alert_key] = now + timedelta(
+        minutes=settings.trend_alert_cooldown_minutes
+    )
+    await _notify_telegram(client, alert)
+
+
+async def _process_binance_aggregate_trade(
+    client: httpx.AsyncClient,
+    trade: dict,
+    received_at: datetime | None = None,
+) -> None:
+    if trade.get("e") != "aggTrade":
+        return
+    try:
+        symbol = trade["s"]
+        timestamp_ms = int(trade["T"])
+        price = float(trade["p"])
+        quantity = float(trade["q"])
+        buyer_is_maker = trade["m"]
+    except (KeyError, TypeError, ValueError):
+        return
+    if not isinstance(buyer_is_maker, bool) or quantity <= 0:
+        return
+    await _process_market_trade(
+        client,
+        "binance-usdm",
+        symbol,
+        timestamp_ms,
+        price,
+        price * quantity,
+        "sell" if buyer_is_maker else "buy",
+        received_at,
+    )
+
+
+async def _process_bybit_trade_message(client: httpx.AsyncClient, payload: dict) -> None:
+    if not str(payload.get("topic", "")).startswith("publicTrade."):
+        return
+    for trade in payload.get("data", []):
+        if not isinstance(trade, dict):
+            continue
+        try:
+            await _process_market_trade(
+                client,
+                "bybit-linear",
+                trade["s"],
+                int(trade["T"]),
+                float(trade["p"]),
+                float(trade["p"]) * float(trade["v"]),
+                trade["S"].lower(),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+
+
+def _okx_quote_turnover(price: float, size: float, spec: dict) -> float | None:
+    contract_value = spec["ct_val"]
+    if price <= 0 or size <= 0 or contract_value <= 0:
+        return None
+    if spec["ct_val_ccy"] == spec["quote_ccy"]:
+        return size * contract_value
+    if spec["ct_val_ccy"] == spec["base_ccy"]:
+        return price * size * contract_value
+    return None
+
+
+async def _process_okx_trade_message(
+    client: httpx.AsyncClient,
+    payload: dict,
+    contract_specs: dict[str, dict],
+) -> None:
+    if payload.get("arg", {}).get("channel") != "trades":
+        if payload.get("event") == "error":
+            raise RuntimeError(f"OKX subscription rejected: {payload.get('code', 'unknown')}")
+        return
+    for trade in payload.get("data", []):
+        if not isinstance(trade, dict):
+            continue
+        try:
+            inst_id = trade["instId"]
+            spec = contract_specs[inst_id]
+            price = float(trade["px"])
+            turnover = _okx_quote_turnover(price, float(trade["sz"]), spec)
+            if turnover is None:
+                continue
+            symbol = inst_id.replace("-", "").replace("SWAP", "")
+            await _process_market_trade(
+                client,
+                "okx-swap",
+                symbol,
+                int(trade["ts"]),
+                price,
+                turnover,
+                trade["side"].lower(),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+
+
+async def _stream_symbols(venue: str) -> list[str]:
+    return sorted(
+        symbol
+        for market_venue, symbol in ticker_snapshot_by_key
+        if market_venue == venue
+    )
+
+
+async def _subscribe_bybit(stream) -> None:
+    symbols = await _stream_symbols("bybit-linear")
+    for start in range(0, len(symbols), 100):
+        await stream.send(json.dumps({
+            "op": "subscribe",
+            "args": [f"publicTrade.{symbol}" for symbol in symbols[start:start + 100]],
+        }))
+
+
+async def _get_okx_contract_specs(client: httpx.AsyncClient) -> dict[str, dict]:
+    global okx_contract_specs, okx_contract_specs_updated_at
+    now = datetime.now(timezone.utc)
+    if okx_contract_specs_updated_at and now - okx_contract_specs_updated_at < timedelta(minutes=5):
+        return okx_contract_specs
+    adapter = next(adapter for adapter in ADAPTERS if adapter.venue == "okx-swap")
+    okx_contract_specs = await adapter.fetch_swap_contract_specs(client)
+    okx_contract_specs_updated_at = now
+    return okx_contract_specs
+
+
+async def _subscribe_okx(stream, client: httpx.AsyncClient) -> dict[str, dict]:
+    specs = await _get_okx_contract_specs(client)
+    instrument_ids = sorted(
+        ticker["inst_id"]
+        for (venue, _), ticker in ticker_snapshot_by_key.items()
+        if venue == "okx-swap" and ticker["inst_id"] in specs
+    )
+    for start in range(0, len(instrument_ids), 50):
+        await stream.send(json.dumps({
+            "op": "subscribe",
+            "args": [
+                {"channel": "trades", "instId": inst_id}
+                for inst_id in instrument_ids[start:start + 50]
+            ],
+        }))
+    return specs
+
+
+async def _run_trend_trade_stream(venue: str, url: str) -> None:
+    delay_seconds = 1
+    async with httpx.AsyncClient() as client:
+        while True:
+            if venue != "binance-usdm" and not any(
+                market_venue == venue for market_venue, _ in ticker_snapshot_by_key
+            ):
+                await asyncio.sleep(2)
+                continue
+            try:
+                async with websockets.connect(
+                    url,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    close_timeout=5,
+                    max_queue=1000,
+                ) as stream:
+                    delay_seconds = 1
+                    trend_stream_error[venue] = None
+                    contract_specs = {}
+                    if venue == "bybit-linear":
+                        await _subscribe_bybit(stream)
+                    elif venue == "okx-swap":
+                        contract_specs = await _subscribe_okx(stream, client)
+                    connected_at = asyncio.get_running_loop().time()
+                    refresh_seconds = (
+                        24 * 60 * 60 if venue == "binance-usdm"
+                        else TREND_STREAM_REFRESH_SECONDS
+                    )
+                    next_application_ping = asyncio.get_running_loop().time() + 20
+                    while True:
+                        loop = asyncio.get_running_loop()
+                        refresh_remaining = refresh_seconds - (loop.time() - connected_at)
+                        if refresh_remaining <= 0:
+                            break
+                        if loop.time() >= next_application_ping:
+                            if venue == "bybit-linear":
+                                await stream.send(json.dumps({"op": "ping"}))
+                            elif venue == "okx-swap":
+                                await stream.send("ping")
+                            next_application_ping = loop.time() + 20
+                            continue
+                        remaining = min(refresh_remaining, next_application_ping - loop.time())
+                        try:
+                            message = await asyncio.wait_for(stream.recv(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            continue
+                        if message == "ping" and venue == "okx-swap":
+                            await stream.send("pong")
+                            continue
+                        try:
+                            payload = json.loads(message)
+                        except (json.JSONDecodeError, TypeError):
+                            logging.warning("Ignoring malformed %s trade-stream message", venue)
+                            continue
+                        if isinstance(payload, dict) and "data" in payload and venue == "binance-usdm":
+                            payload = payload["data"]
+                        if (
+                            venue == "bybit-linear"
+                            and isinstance(payload, dict)
+                            and payload.get("op") == "subscribe"
+                            and payload.get("success") is False
+                        ):
+                            raise RuntimeError("Bybit trade-stream subscription rejected")
+                        messages = payload if isinstance(payload, list) else [payload]
+                        for item in messages:
+                            if not isinstance(item, dict):
+                                continue
+                            if venue == "binance-usdm":
+                                await _process_binance_aggregate_trade(client, item)
+                            elif venue == "bybit-linear":
+                                await _process_bybit_trade_message(client, item)
+                            else:
+                                await _process_okx_trade_message(client, item, contract_specs)
+            except asyncio.CancelledError:
+                raise
+            except (
+                websockets.exceptions.WebSocketException,
+                OSError,
+                asyncio.TimeoutError,
+                httpx.HTTPError,
+                RuntimeError,
+            ) as exc:
+                trend_stream_error[venue] = type(exc).__name__
+                logging.warning(
+                    "%s trade stream disconnected (%s); retrying in %ds",
+                    venue,
+                    trend_stream_error[venue],
+                    delay_seconds,
+                )
+                await asyncio.sleep(delay_seconds)
+                delay_seconds = min(delay_seconds * 2, 30)
+            else:
+                await asyncio.sleep(0.5)
+
+
+async def trend_stream_loop() -> None:
+    tasks = [
+        asyncio.create_task(_run_trend_trade_stream("binance-usdm", BINANCE_AGG_TRADE_STREAM)),
+        asyncio.create_task(_run_trend_trade_stream("bybit-linear", BYBIT_PUBLIC_TRADE_STREAM)),
+        asyncio.create_task(_run_trend_trade_stream("okx-swap", OKX_PUBLIC_TRADE_STREAM)),
+    ]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _window_price_change(
@@ -524,7 +887,7 @@ async def _evaluate_candidate(
 
 
 async def scan_once() -> list[dict]:
-    global latest_tickers, latest_scan_at, latest_scan_duration_ms
+    global latest_tickers, ticker_snapshot_by_key, latest_scan_at, latest_scan_duration_ms
     started = asyncio.get_running_loop().time()
     now = datetime.now(timezone.utc)
     fresh = []
@@ -577,7 +940,8 @@ async def scan_once() -> list[dict]:
         pulse_seen.clear()
         pulse_seen.update(current_pulse_symbols)
         latest_tickers = fresh
-        ticker_by_key = {(ticker["venue"], ticker["symbol"]): ticker for ticker in fresh}
+        ticker_snapshot_by_key = {(ticker["venue"], ticker["symbol"]): ticker for ticker in fresh}
+        ticker_by_key = ticker_snapshot_by_key
         adapter_by_venue = {adapter.venue: adapter for adapter in ADAPTERS}
         open_trades = db.list_open_trades()
         position_checks = []
@@ -641,6 +1005,20 @@ def provider_health():
                 "stale" if age_seconds > settings.market_poll_seconds * 3 else "fresh"
             ),
             "age_seconds": age_seconds,
+        })
+    for venue, last_message_at in trend_stream_last_message.items():
+        stream_age_seconds = None
+        if last_message_at:
+            last_message = datetime.fromisoformat(last_message_at)
+            stream_age_seconds = max(0, int((now - last_message).total_seconds()))
+        result.append({
+            "venue": f"{venue}-trades",
+            "last_success": last_message_at,
+            "error": trend_stream_error[venue],
+            "freshness": "unknown" if stream_age_seconds is None else (
+                "stale" if stream_age_seconds > 30 else "fresh"
+            ),
+            "age_seconds": stream_age_seconds,
         })
     return result
 

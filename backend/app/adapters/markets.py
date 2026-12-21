@@ -135,6 +135,33 @@ class BybitLinearAdapter(PublicMarketAdapter):
 class OKXSwapAdapter(PublicMarketAdapter):
     venue = "okx-swap"
     url = "https://www.okx.com/api/v5/market/tickers?instType=SWAP"
+    instruments_url = "https://www.okx.com/api/v5/public/instruments"
+
+    async def fetch_swap_contract_specs(self, client):
+        response = await client.get(
+            self.instruments_url,
+            params={"instType": "SWAP"},
+            timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("code") != "0":
+            raise RuntimeError(payload.get("msg", "OKX instruments API error"))
+        specs = {}
+        for item in payload.get("data", []):
+            inst_id = item.get("instId", "")
+            if not inst_id.endswith("-USDT-SWAP"):
+                continue
+            try:
+                specs[inst_id] = {
+                    "ct_val": float(item["ctVal"]),
+                    "ct_val_ccy": item["ctValCcy"],
+                    "base_ccy": item["baseCcy"],
+                    "quote_ccy": item["quoteCcy"],
+                }
+            except (KeyError, TypeError, ValueError):
+                continue
+        return specs
 
     async def fetch_tickers(self, client):
         response = await client.get(self.url, timeout=8)
@@ -150,6 +177,7 @@ class OKXSwapAdapter(PublicMarketAdapter):
             try:
                 change = (float(r["last"]) / float(r["open24h"]) - 1) * 100 if float(r["open24h"]) else 0
                 rows.append({"venue": self.venue, "symbol": inst.replace("-", "").replace("SWAP", ""),
+                             "inst_id": inst,
                              "last_price": float(r["last"]), "quote_volume_24h": float(r.get("volCcy24h", 0)),
                              "change_24h_pct": change, "high_24h": float(r.get("high24h", 0)),
                              "low_24h": float(r.get("low24h", 0))})

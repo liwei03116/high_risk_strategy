@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from collections.abc import Sequence
 from statistics import median
 from zoneinfo import ZoneInfo
 
@@ -71,6 +72,71 @@ def early_market_impulse(
             "turnover_baseline_1m": baseline,
             "turnover_multiple": turnover / baseline,
             "window": "1m",
+        },
+    }
+
+
+def short_window_trend(
+    symbol: str,
+    trades: Sequence[tuple[int, float, float, float]],
+    now_ms: int,
+    window_seconds: int = 15,
+    move_threshold_pct: float = 0.5,
+    turnover_threshold: float = 50_000.0,
+    flow_dominance: float = 0.65,
+) -> dict | None:
+    points = tuple(trades)
+    if len(points) < 2:
+        return None
+    window_ms = window_seconds * 1000
+    baseline_options = [
+        (abs((now_ms - timestamp_ms) - window_ms), timestamp_ms, price)
+        for timestamp_ms, price, _, _ in points[:-1]
+        if window_ms - 5_000 <= now_ms - timestamp_ms <= window_ms + 5_000
+    ]
+    if not baseline_options:
+        return None
+    distance, baseline_timestamp, baseline_price = min(baseline_options)
+    if distance > 5_000 or baseline_price <= 0:
+        return None
+    current_price = points[-1][1]
+    change_pct = (current_price / baseline_price - 1) * 100
+    window_trades = [trade for trade in points if trade[0] > baseline_timestamp]
+    buy_turnover = sum(trade[2] for trade in window_trades)
+    sell_turnover = sum(trade[3] for trade in window_trades)
+    turnover = buy_turnover + sell_turnover
+    if turnover < turnover_threshold:
+        return None
+    if change_pct >= move_threshold_pct:
+        direction = "long-watch"
+        dominant_flow = buy_turnover
+        aggressive_side = "buy"
+    elif change_pct <= -move_threshold_pct:
+        direction = "short-watch"
+        dominant_flow = sell_turnover
+        aggressive_side = "sell"
+    else:
+        return None
+    dominance = dominant_flow / turnover
+    if dominance < flow_dominance:
+        return None
+    return {
+        "symbol": symbol,
+        "direction": direction,
+        "source": "market",
+        "title": "15-second trend observation",
+        "explanation": (
+            f"Early trend observation: {window_seconds}-second move {change_pct:.2f}%, "
+            f"{turnover:,.0f} USDT traded, and aggressive {aggressive_side} flow "
+            f"was {dominance:.0%}. Informational watch only."
+        ),
+        "details": {
+            "tier": "trend",
+            "change_pct": change_pct,
+            "quote_turnover": turnover,
+            "aggressive_side": aggressive_side,
+            "flow_dominance": dominance,
+            "window": f"{window_seconds}s",
         },
     }
 

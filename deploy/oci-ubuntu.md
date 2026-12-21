@@ -8,7 +8,9 @@ the OCI security list or Ubuntu firewall.
 ## 1. Prepare the instance
 
 Allow SSH (TCP 22) in the OCI network security rules, preferably only from your
-current public IP. Do not add inbound rules for ports 8000 or 8080.
+current public IP. Do not add inbound rules for ports 8000 or 8080. The instance
+needs outbound HTTPS/WSS access to the configured exchange public market-data
+endpoints for REST scanning and WebSocket trend alerts.
 
 On the Ubuntu instance:
 
@@ -18,6 +20,33 @@ sudo apt install -y docker.io docker-compose-v2 unzip
 sudo systemctl enable --now docker
 docker compose version
 ```
+
+### Outbound network dependencies for the trend-watch layer
+
+The backend runs one public, unauthenticated WebSocket stream for each of
+Binance USDⓈ-M, Bybit Linear, and OKX Swap. Docker and the Ubuntu OS do not
+need an inbound listener for these connections.
+
+Allow outbound TCP to the following public endpoints:
+
+| Exchange | Connection | Host | Port |
+| --- | --- | --- | --- |
+| Binance USDⓈ-M | WebSocket | `fstream.binance.com` | 443 |
+| Bybit Linear | WebSocket | `stream.bybit.com` | 443 |
+| OKX Swap | WebSocket | `ws.okx.com` | 8443 |
+| Binance / Bybit / OKX | REST market data | `fapi.binance.com`, `api.bybit.com`, `www.okx.com` | 443 |
+
+The OCI security list or network security group should permit established
+outbound traffic and DNS. A restrictive Ubuntu `ufw` configuration must also
+allow outbound TCP/DNS. Do not open inbound ports 8000 or 8080 for this layer;
+the dashboard remains reachable only through the SSH tunnel.
+
+The backend image installs `websockets>=12,<18` from
+`backend/requirements.txt`; no extra host-side Python or WebSocket package is
+required. Bybit and OKX subscriptions are refreshed every 60 seconds, while the
+Binance all-market aggregate-trade stream is reconnected daily and after errors.
+The backend retries disconnected streams independently with exponential backoff
+and exposes freshness/errors through `/api/sources` and `/api/health`.
 
 ## 2. Upload and configure the application
 
@@ -56,6 +85,23 @@ sudo docker compose ps
 sudo docker compose logs --tail=100
 curl http://127.0.0.1:8080/api/health
 ```
+
+To verify the three trend WebSockets and their provider health, run:
+
+```bash
+curl -s http://127.0.0.1:8080/api/sources | python3 -m json.tool
+curl -s http://127.0.0.1:8080/api/health | python3 -m json.tool
+sudo docker compose logs --tail=200 backend
+```
+
+The `market` entries should include `binance-usdm`, `bybit-linear`, and
+`okx-swap`, plus `binance-usdm-trades`, `bybit-linear-trades`, and
+`okx-swap-trades` for the WebSocket health. A healthy stream has no `error`
+and a `freshness` of `fresh`.
+Unknown or stale status usually means outbound WSS access, DNS, exchange
+availability, or the exchange-specific subscription format needs investigation.
+Each stream reconnects independently, so one venue may remain unavailable
+without stopping the other venues or the REST scanner.
 
 ## 4. Open the dashboard through SSH
 
